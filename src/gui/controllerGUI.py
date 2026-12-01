@@ -27,6 +27,12 @@ except ImportError:
     print("[!] Error: djitellopy not found. Run: /usr/bin/python3.11 -m pip install djitellopy")
     sys.exit(1)
 
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
 
 class TelloController:
     """
@@ -285,8 +291,14 @@ class ControllerGUI(tb.Window):
                                    font=("Impact", 30), bootstyle="secondary")
         self.video_label.place(relx=0.5, rely=0.5, anchor="center")
 
+        self.video_image = None
+        self.video_image_id = None
+        self.video_frame_path = "/tmp/tello_capture/live_frame.jpg"
+        self.capture_status_path = "/tmp/tello_capture/status.txt"
+
         self._setup_hud()
         self._bind_keys()
+        self._start_video_monitor()
 
     def disconnect_drone(self):
         """
@@ -519,6 +531,50 @@ class ControllerGUI(tb.Window):
             self.after(0, lambda: print(msg))
         
         threading.Thread(target=flip_thread, daemon=True).start()
+    
+    def _start_video_monitor(self):
+        """Poll the passive capture live-frame JPEG and render it on the canvas."""
+        self._update_live_video()
+
+    def _update_live_video(self):
+        status = "Waiting for Tello video"
+        if os.path.isfile(self.capture_status_path):
+            try:
+                with open(self.capture_status_path, "r", encoding="utf-8") as status_file:
+                    status = status_file.read().strip() or status
+            except OSError:
+                pass
+
+        if not os.path.isfile(self.video_frame_path):
+            self.video_label.configure(text=f"[ {status.upper()} ]")
+            self.video_label.place(relx=0.5, rely=0.5, anchor="center")
+            self.after(250, self._update_live_video)
+            return
+
+        if Image is not None:
+            try:
+                image = Image.open(self.video_frame_path)
+                image = image.convert("RGB")
+
+                width = max(self.video_canvas.winfo_width(), 640)
+                height = max(self.video_canvas.winfo_height(), 360)
+                image.thumbnail((width, height), Image.Resampling.LANCZOS)
+
+                photo = ImageTk.PhotoImage(image)
+                self.video_image = photo
+
+                if self.video_image_id is None:
+                    self.video_image_id = self.video_canvas.create_image(
+                        width // 2, height // 2, image=photo, anchor="center"
+                    )
+                else:
+                    self.video_canvas.itemconfig(self.video_image_id, image=photo)
+
+                self.video_label.place_forget()
+            except Exception:
+                pass
+
+        self.after(250, self._update_live_video)
     
     def _on_closing(self):
         """Handle window closing."""

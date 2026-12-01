@@ -9,19 +9,27 @@ import glob
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
+import threading
 
 REQUIRED_TOOLS = ["airmon-ng", "airodump-ng", "iw", "ip", "tshark", "ffmpeg"]
 SCAN_PREFIX = "/tmp/tello_scan"
-OUTPUT_PCAP = "tello_stream.pcapng"
-RAW_H264 = "raw_stream.h264"
-OUTPUT_MP4 = "drone_flight_output.mp4"
+ARTIFACT_DIR = "/tmp/tello_capture"
+os.makedirs(ARTIFACT_DIR, mode=0o777, exist_ok=True)
+OUTPUT_PCAP = os.path.join(ARTIFACT_DIR, "tello_stream.pcapng")
+RAW_H264 = os.path.join(ARTIFACT_DIR, "raw_stream.h264")
+OUTPUT_MP4 = os.path.join(ARTIFACT_DIR, "drone_flight_output.mp4")
+LIVE_FRAME = os.path.join(ARTIFACT_DIR, "live_frame.jpg")
+STATUS_FILE = os.path.join(ARTIFACT_DIR, "status.txt")
+TELLO_IP = "192.168.10.1"
+TELLO_COMMAND_PORT = 8889
 VIDEO_PORT = 11111
 # tshark field holding the undissected UDP payload. If you get no payloads,
 # try "udp.payload" (newer tshark versions).
-TSHARK_PAYLOAD_FIELD = "data"
+TSHARK_PAYLOAD_FIELDS = ("udp.payload", "data")
 
 
 def run(cmd, check=False):
@@ -49,17 +57,19 @@ def check_environment():
 
 
 def detect_interface():
-    """Find a wireless interface (any interface with a /sys/.../wireless dir)."""
+    """Find a wireless interface (preferring the interface selected by INDRA)."""
+    selected = os.environ.get("INDRA_INTERFACE", "").strip()
+    if selected:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name == selected:
+                return name
+        die(f"[-] Selected interface '{selected}' was not found.")
+
     for name in sorted(os.listdir("/sys/class/net")):
         if os.path.isdir(f"/sys/class/net/{name}/wireless"):
             return name
 
-    iface = input(
-        "[?] Please enter your Wi-Fi interface name manually (e.g., wlan0): "
-    ).strip()
-    if not iface:
-        die("[-] No interface given.")
-    return iface
+    die("[-] No wireless interface found. Select an interface in INDRA.")
 
 
 def enable_monitor_mode(iface):
@@ -133,18 +143,103 @@ def scan_for_tello(iface, seconds=10):
     return None
 
 
-def record_pcap(iface):
-    print(f"[+] Recording UDP port {VIDEO_PORT} packets to {OUTPUT_PCAP}...")
-    print("[*] Press Ctrl+C when you are done flying to stop recording and extract the video.")
+def extract_live_payload():
+    """Extract UDP 11111 payloads into a raw H264 file and generate a preview frame."""
+    if not os.path.isfile(OUTPUT_PCAP) or os.path.getsize(OUTPUT_PCAP) < 24:
+        return
 
-    # start_new_session=True keeps tshark out of the terminal's Ctrl+C, so we
-    # can stop it cleanly ourselves (exactly one SIGINT).
+    lines = None
+    for field in TSHARK_PAYLOAD_FIELDS:
+        result = subprocess.run(
+            [
+                "tshark", "-r", OUTPUT_PCAP,
+                "-Y", f"udp.port == {VIDEO_PORT}",
+                "-T", "fields", "-e", field,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        candidate = [ln for ln in result.stdout.splitlines() if ln.strip()]
+        if candidate:
+            lines = candidate
+            break
+
+    if not lines:
+        return
+
+    buffer = bytearray()
+    for line in lines:
+        try:
+            raw = bytes.fromhex(line.strip().replace(":", ""))
+        except ValueError:
+            continue
+        if len(raw) > 2:
+            buffer.extend(raw[2:])
+
+    if not buffer:
+        return
+
+    with open(RAW_H264, "wb") as raw_file:
+        raw_file.write(buffer)
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", RAW_H264,
+         "-frames:v", "1", "-q:v", "3", LIVE_FRAME],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=8,
+    )
+
+
+def live_extractor(stop_event):
+    while not stop_event.is_set():
+        try:
+            extract_live_payload()
+        except Exception as error:
+            print(f"[-] Live extraction warning: {error}")
+        stop_event.wait(2)
+
+
+TARGET_BSSID = None
+
+
+def record_pcap(iface, bssid=None):
+    global TARGET_BSSID
+    TARGET_BSSID = bssid
+
+    os.makedirs(ARTIFACT_DIR, mode=0o777, exist_ok=True)
+    os.chmod(ARTIFACT_DIR, 0o777)
+    for artifact in (OUTPUT_PCAP, RAW_H264, OUTPUT_MP4, LIVE_FRAME, STATUS_FILE):
+        if os.path.isfile(artifact):
+            os.remove(artifact)
+
+    print(f"[+] Recording all monitor traffic to {OUTPUT_PCAP}...")
+    print(f"[*] UDP video packets use port {VIDEO_PORT}; post-processing will filter them.")
+    print("[*] Capture will stop automatically after 60 seconds.")
+
+    stop_event = threading.Event()
+    extractor = threading.Thread(target=live_extractor, args=(stop_event,), daemon=True)
+    extractor.start()
+
     tshark = subprocess.Popen(
-        ["tshark", "-i", iface, "-f", f"udp port {VIDEO_PORT}", "-w", OUTPUT_PCAP, "-q"],
+        ["tshark", "-i", iface, "-w", OUTPUT_PCAP, "-q"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
         start_new_session=True,
     )
+    set_status("Capturing live Tello stream")
+
+    capture_error = ""
+    start_time = time.monotonic()
+    capture_seconds = 60
     try:
         while tshark.poll() is None:
+            elapsed = time.monotonic() - start_time
+            remaining = max(0, int(capture_seconds - elapsed))
+            set_status(f"Capturing Tello stream — {remaining}s")
+            if elapsed >= capture_seconds:
+                break
             time.sleep(0.5)
     except KeyboardInterrupt:
         pass
@@ -156,21 +251,53 @@ def record_pcap(iface):
     except subprocess.TimeoutExpired:
         tshark.kill()
 
+    send_tello_command("streamoff")
+    set_status("Capture complete — processing video")
+
+    stop_event.set()
+    extractor.join(timeout=3)
+
+    _, capture_error = tshark.communicate(timeout=2)
+    if tshark.returncode not in (0, None) and capture_error:
+        print(f"[-] tshark capture error: {capture_error.strip()}")
+
+    if not os.path.isfile(OUTPUT_PCAP) or os.path.getsize(OUTPUT_PCAP) < 24:
+        die("[-] Capture file is empty. Verify monitor mode and that the Tello stream is started.")
+
+    packet_count = subprocess.run(
+        ["tshark", "-r", OUTPUT_PCAP, "-Y", f"udp.port == {VIDEO_PORT}", "-T", "fields", "-e", "frame.number"],
+        capture_output=True,
+        text=True,
+    ).stdout
+    udp_count = len([line for line in packet_count.splitlines() if line.strip()])
+    print(f"[+] Captured {udp_count} UDP port {VIDEO_PORT} video packets.")
+    set_status(f"Captured {udp_count} Tello video packets")
+
+    if udp_count == 0:
+        print("[-] No Tello video packets were found. Keep the Tello app/stream active and verify Channel/BSSID.")
+        set_status("No UDP port 11111 packets captured")
+
 
 def extract_h264():
     print("\n[+] Processing PCAP to extract raw H.264 video bytes...")
     print(f"[*] Carving UDP payloads from port {VIDEO_PORT}...")
 
-    result = subprocess.run(
-        [
-            "tshark", "-r", OUTPUT_PCAP,
-            "-Y", f"udp.port == {VIDEO_PORT}",
-            "-T", "fields", "-e", TSHARK_PAYLOAD_FIELD,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+    lines = None
+    for field in TSHARK_PAYLOAD_FIELDS:
+        result = subprocess.run(
+            [
+                "tshark", "-r", OUTPUT_PCAP,
+                "-Y", f"udp.port == {VIDEO_PORT}",
+                "-T", "fields", "-e", field,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        candidate = [ln for ln in result.stdout.splitlines() if ln.strip()]
+        if candidate:
+            lines = candidate
+            break
+
     if not lines:
         die(f"[-] No UDP payloads found on port {VIDEO_PORT}.")
 
@@ -216,8 +343,26 @@ def remux_to_mp4():
     if os.path.isfile(OUTPUT_MP4) and os.path.getsize(OUTPUT_MP4) > 0:
         print("\n[======== SUCCESS ========]")
         print(f"[+] Final video saved as: {OUTPUT_MP4}")
+        set_status("MP4 video processing complete")
     else:
         print(f"[-] FFmpeg remuxing failed. You can inspect '{RAW_H264}' directly.")
+
+
+def set_status(message):
+    try:
+        with open(STATUS_FILE, "w", encoding="utf-8") as status:
+            status.write(message)
+    except OSError:
+        pass
+
+
+def send_tello_command(command):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(1)
+    try:
+        sock.sendto(command.encode("ascii"), (TELLO_IP, TELLO_COMMAND_PORT))
+    finally:
+        sock.close()
 
 
 def main():
@@ -247,17 +392,24 @@ def main():
         print(f"[+] Locking interface {iface} onto Channel {tello['channel']}...")
         run(["iw", "dev", iface, "set", "channel", str(tello["channel"])])
 
-        print()
-        print("==============================================================================")
-        print(f" STEP 1: Connect your phone to the Tello Wi-Fi ({tello['essid']}).")
-        print(" STEP 2: Open the Tello App and start the live video feed.")
-        print(" STEP 3: Return here and press [ENTER] to start recording.")
-        print(" NOTE:   Capture MUST begin before (or at the same moment as) 'streamon'.")
-        print("         If you start late, SPS/PPS/IDR are missed and the H.264 is unplayable.")
-        print("==============================================================================")
-        input()
+        print("[+] Restoring managed mode to start the Tello video stream...")
+        restore_managed_mode(iface)
+        time.sleep(3)
+        send_tello_command("command")
+        time.sleep(0.5)
+        send_tello_command("streamon")
+        time.sleep(2)
 
-        record_pcap(iface)
+        print("[+] Re-enabling monitor mode for packet capture...")
+        enable_monitor_mode(iface)
+        if not is_monitor(iface):
+            die("[-] Failed to restore monitor mode before capture.")
+        run(["iw", "dev", iface, "set", "channel", str(tello["channel"])])
+
+        print()
+        print("[+] Starting automatic capture and requesting Tello video stream...")
+        set_status("Starting Tello capture")
+        record_pcap(iface, tello["bssid"])
         extract_h264()
         remux_to_mp4()
 
