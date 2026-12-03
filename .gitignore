@@ -1,2 +1,6 @@
 *.pyc
 /data/
+/tools/DatCon/
+
+# macOS
+.DS_Store
