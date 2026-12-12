@@ -464,7 +464,7 @@ vboxapi==1.0
 venusian==3.1.0
 virtualenv==20.25.0+ds
 wafw00f==2.2.0
-waitress==2.1.2
+waitress==3.0.1
 wapiti3==3.0.4
 wcwidth==0.2.6
 webargs==8.0.1
